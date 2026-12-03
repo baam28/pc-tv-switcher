@@ -70,8 +70,8 @@ namespace TVMode
         {
             ClearUi();
             const float width = 520;
-            ClientSize = new Size(Sc.S(width), Sc.S(365));
-            status = AddLabel(this, notice ?? "", 24, 260, width - 48, 54, Sc.Font(12.5f),
+            ClientSize = new Size(Sc.S(width), Sc.S(376));
+            status = AddLabel(this, notice ?? "", 24, 264, width - 48, 48, Sc.Body(),
                 noticeIsError ? Theme.Danger : Theme.Muted);
 
             switch (step)
@@ -83,16 +83,16 @@ namespace TVMode
                     break;
                 case Step.ChooseTv:
                     Heading("Choose your TV screens", "Turn on the TV, then select the screens you want in TV mode. Identify numbers the screens that are already on.");
-                    var list = Place(this, new CheckList { Font = Sc.Font(13), DetailFont = Sc.Font(11.5f, true), RowHeight = Sc.S(32) },
-                        24, 100, width - 48, 112);
+                    var list = Place(this, new CheckList { Font = Sc.Body(), GlyphFont = Sc.Icons(16), RowHeight = Sc.S(32) },
+                        24, 104, width - 48, 112);
                     list.SetRows(displays.Select((d, i) => new CheckList.Row
                     {
                         Key = d.Key, Text = (i + 1) + ". " + d.DisplayName, Checked = selected.Contains(d.Key),
-                        Detail = d.Active ? "ON" : "OFF"
+                        Glyph = Theme.ScreenGlyph(d.Connection), Active = d.Active
                     }));
                     list.RowToggled += row => { if (row.Checked) selected.Add(row.Key); else selected.Remove(row.Key); };
-                    Button("Identify", 24, 221, 92, Identify);
-                    Button("Refresh", 124, 221, 92, RefreshDisplays);
+                    Button("Identify", 24, 224, 92, Identify);
+                    Button("Refresh", 124, 224, 92, RefreshDisplays);
                     Button("Back", 24, 320, 88, BackToPc);
                     Button("Test TV setup", 344, 320, 152, StartPreview, true);
                     break;
@@ -103,17 +103,14 @@ namespace TVMode
                     break;
                 case Step.Finish:
                     Heading("Choose TV sound and shortcuts", "Choose the output to use in TV mode. Finishing saves both profiles and returns you to your previous setup.");
-                    Caption(this, "TV sound output", 24, 103, width - 48);
-                    var audio = Place(this, new DarkCombo { Font = Sc.Font(13), ItemHeight = Sc.S(26) }, 24, 126, width - 48, 32);
-                    audio.Items.Add(new DarkCombo.Item { Text = "Don't change", Tag = "" });
-                    foreach (var output in outputs)
-                        audio.Items.Add(new DarkCombo.Item { Text = output.Name, Tag = output.Id });
-                    audio.SelectedItem = audio.Items.Cast<DarkCombo.Item>().FirstOrDefault(i => (string)i.Tag == tvAudio) ?? audio.Items[0];
-                    audio.SelectedIndexChanged += delegate { tvAudio = (string)audio.SelectedEntry.Tag; };
-                    Button("Test sound output", 24, 169, 148, TestSound);
-                    Button("Refresh", 180, 169, 92, RefreshAudio);
-                    var shortcuts = Place(this, new Toggle { Text = "Create three desktop shortcuts", Font = Sc.Font(13), ForeColor = Theme.Fg },
-                        24, 218, width - 48, 28);
+                    Caption(this, "TV sound output", 24, 104, width - 48);
+                    var audio = Place(this, new SoundPicker(Sc, "TV sound output"), 24, 128, width - 48, 32);
+                    audio.SetOutputs(outputs, tvAudio);
+                    audio.SelectionChanged += delegate { tvAudio = audio.SelectedEntry.Id; };
+                    Button("Test sound output", 24, 172, 148, TestSound);
+                    Button("Refresh", 180, 172, 92, RefreshAudio);
+                    var shortcuts = Place(this, new Toggle { Text = "Create three desktop shortcuts", Font = Sc.Body(), ForeColor = Theme.Fg },
+                        24, 216, width - 48, 24);
                     shortcuts.SetQuietly(createShortcuts);
                     shortcuts.CheckedChanged += delegate { createShortcuts = shortcuts.Checked; };
                     Button("Back", 24, 320, 88, () => ReturnToScreenSelection(null));
@@ -124,14 +121,14 @@ namespace TVMode
 
         void Heading(string title, string description)
         {
-            AddLabel(this, title, 24, 18, 472, 31, Sc.Font(20, true), Theme.Fg);
-            AddLabel(this, description, 24, 52, 472, 44, Sc.Font(13), Theme.Muted);
+            AddLabel(this, title, 24, 24, 472, 24, Sc.Title(), Theme.Fg);
+            AddLabel(this, description, 24, 56, 472, 40, Sc.Body(), Theme.Muted);
         }
 
         void Button(string text, int x, int y, int width, Action action, bool primary = false)
         {
-            var button = Place(this, new FlatButton { Text = text, Font = Sc.Font(13, primary),
-                Style = primary ? FlatButton.Kind.Primary : FlatButton.Kind.Ghost }, x, y, width, 33);
+            var button = Place(this, new FlatButton { Text = text, Font = Sc.Body(primary),
+                Style = primary ? FlatButton.Kind.Primary : FlatButton.Kind.Ghost }, x, y, width, 32);
             button.Click += delegate { action(); };
         }
 

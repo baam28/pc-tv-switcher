@@ -22,7 +22,7 @@ Connect your displays and turn on the TV. On a fresh setup, the wizard opens whe
 
 1. Under **PC profile** and **TV profile**, tick the screens each mode should turn on. Each mode turns off displays outside its profile.
 2. Choose a sound output for each profile, or select **Don't change** to keep the current Windows output.
-3. To save a specific layout, switch to that mode and arrange the displays in **Windows Settings → System → Display**. In PC–TV Switcher, select **Save current setup** in that profile. Saved layouts include resolution, refresh rate, rotation, arrangement, and the main display. Use **Forget** to go back to the layout Windows remembers for that set of screens. Windows manages scaling and HDR separately.
+3. To save a specific layout, switch to that mode and arrange the displays in **Windows Settings → System → Display**. In PC–TV Switcher, select **Save** in that profile. Saved layouts include resolution, refresh rate, rotation, arrangement, and the main display. Open the profile's **…** menu and select **Forget** to go back to the layout Windows remembers for that set of screens. Windows manages scaling and HDR separately.
 
 ## Switch modes
 

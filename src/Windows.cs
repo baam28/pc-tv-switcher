@@ -15,16 +15,25 @@ namespace TVMode
     class MainForm : ThemedForm
     {
         const int HOTKEY_TOGGLE = 1;
-        const float W = 640, H = 684;
+        const float W = 640;
+        const float WindowPadding = 16, CardGap = 12;
 
-        bool allowShow, exiting, loading, trayHintShown, hotkeyRegistered;
+        bool allowShow, exiting, trayHintShown, hotkeyRegistered;
         Mode currentMode = Mode.Unknown;
 
         // controls (recreated on every BuildUi)
         Pill pill;
         FlatButton btnPc, btnTv;
         ProfileUi pcUi, tvUi;
-        Label lblStatus;
+        Card setupCard;
+        Label setupHeading, setupDetail;
+        Card appCard;
+        Card appRows;
+        FlatButton addAppButton;
+        int appCardVisibleRows;
+        StatusToast statusToast;
+        string statusText = "";
+        bool statusError;
 
         NotifyIcon tray;
         ContextMenuStrip trayMenu;
@@ -41,9 +50,10 @@ namespace TVMode
             public Mode Mode;
             public Card Box;
             public CheckList Screens;
-            public Label Layout;
-            public FlatButton Forget, Save;
-            public DarkCombo Audio;
+            public Label Layout, Sound;
+            public FlatButton Save, LayoutMenu;
+            public ToolTip LayoutTip;
+            public SoundPicker Audio;
         }
 
         /// <summary>A switch to run as soon as the app is up (it was started by a desktop shortcut), or null.</summary>
@@ -71,8 +81,8 @@ namespace TVMode
             displayChangeTimer = new System.Windows.Forms.Timer { Interval = 1200 };
             displayChangeTimer.Tick += delegate { displayChangeTimer.Stop(); RefreshAll(); };
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
-            statusTimer = new System.Windows.Forms.Timer { Interval = 8000 };
-            statusTimer.Tick += delegate { statusTimer.Stop(); if (lblStatus != null) lblStatus.Text = ""; };
+            statusTimer = new System.Windows.Forms.Timer { Interval = 6000 };
+            statusTimer.Tick += delegate { DismissStatus(); };
 
             // Keep the "Start with Windows" entry pointing at this exe if it was moved.
             try { if (Settings.StartWithWindows) Settings.StartWithWindows = true; } catch { }
@@ -95,47 +105,40 @@ namespace TVMode
 
         protected override void BuildUi()
         {
-            loading = true;
-            string keepStatus = lblStatus != null ? lblStatus.Text : "";
             ClearUi();
-            ClientSize = new Size(Sc.S(W), Sc.S(H));
+            appCard = null;
 
             // Header
-            AddLabel(this, Program.AppName, 20, 16, 184, 32, Sc.Font(21, true), Theme.Fg, ContentAlignment.MiddleLeft);
-            pill = Place(this, new Pill { Font = Sc.Font(12, true) }, 210, 22, 100, 22);
-            var btnSettings = IconButton(Theme.GlyphSettings, "Settings", W - 20 - 36);
+            AddLabel(this, Program.AppName, WindowPadding, 16, 184, 32, Sc.Title(), Theme.Fg, ContentAlignment.MiddleLeft);
+            pill = Place(this, new Pill { Font = Sc.Small(true), Visible = false }, 200 + CardGap, 20, 100, 24);
+            var btnSettings = IconButton(Theme.GlyphSettings, "Settings", W - WindowPadding - 32);
             btnSettings.Click += delegate { OpenSettings(); };
-            var btnRefresh = IconButton(Theme.GlyphRefresh, "Refresh", W - 20 - 36 - 42);
+            var btnRefresh = IconButton(Theme.GlyphRefresh, "Refresh", W - WindowPadding - 32 - 40);
             btnRefresh.Click += delegate { RefreshAll(); SetStatus("Refreshed.", false); };
 
             // Mode buttons
-            float colW = (W - 40 - 12) / 2;
-            btnPc = ModeButton("PC mode", Theme.GlyphPc, 20, colW);
-            btnTv = ModeButton("TV mode", Theme.GlyphTv, 20 + colW + 12, colW);
+            float colW = (W - 2 * WindowPadding - CardGap) / 2;
+            btnPc = ModeButton("PC mode", Theme.GlyphPc, WindowPadding, colW);
+            btnTv = ModeButton("TV mode", Theme.GlyphTv, WindowPadding + colW + CardGap, colW);
             btnPc.Click += delegate { DoSwitch(Mode.PC); };
             btnTv.Click += delegate { DoSwitch(Mode.TV); };
 
             // Profiles
-            pcUi = BuildProfile(Mode.PC, "PC profile", 20, colW);
-            tvUi = BuildProfile(Mode.TV, "TV profile", 20 + colW + 12, colW);
+            pcUi = BuildProfile(Mode.PC, "PC profile", WindowPadding, colW);
+            tvUi = BuildProfile(Mode.TV, "TV profile", WindowPadding + colW + CardGap, colW);
+            BuildSetupCard();
 
-            // TV apps (the card grows with the number of apps, and so does the window)
-            float appsH = BuildAppCard(20, 490, W - 40);
+            statusToast = new StatusToast(Sc);
+            statusToast.Dismissed += delegate { DismissStatus(); };
+            Controls.Add(statusToast);
 
-            // Status line
-            float statusY = 490 + appsH + 8;
-            lblStatus = AddLabel(this, keepStatus, 22, statusY, W - 44, 30, Sc.Font(12.5f), Theme.Muted, ContentAlignment.MiddleLeft);
-            ClientSize = new Size(Sc.S(W), Sc.S(statusY + 38));
-            KeepOnScreen();
-
-            loading = false;
             RefreshAll();
             ActiveControl = btnPc;
         }
 
         FlatButton IconButton(string glyph, string tip, float x)
         {
-            var b = Place(this, new FlatButton { Style = FlatButton.Kind.Icon, Glyph = glyph, GlyphFont = Sc.Icons(16), Text = tip, AccessibleName = tip }, x, 14, 36, 36);
+            var b = Place(this, new FlatButton { Style = FlatButton.Kind.Icon, Glyph = glyph, GlyphFont = Sc.Icons(16), Text = tip, AccessibleName = tip }, x, 16, 32, 32);
             new ToolTip().SetToolTip(b, tip);
             return b;
         }
@@ -144,79 +147,165 @@ namespace TVMode
         {
             return Place(this, new FlatButton
             {
-                Style = FlatButton.Kind.Mode, Text = title, Font = Sc.Font(16, true), Glyph = glyph, GlyphFont = Sc.Icons(26),
-                SubtitleFont = Sc.Font(12), Radius = 12
-            }, x, 62, w, 78);
+                Style = FlatButton.Kind.Mode, Text = title, Font = Sc.Body(true), Glyph = glyph, GlyphFont = Sc.Icons(24),
+                SubtitleFont = Sc.Small(), Radius = 12
+            }, x, 64, w, 64);
         }
 
         ProfileUi BuildProfile(Mode mode, string title, float x, float w)
         {
             var ui = new ProfileUi { Mode = mode };
-            ui.Box = Place(this, new Card { Radius = 12 * Sc.F }, x, 152, w, 326);
+            ui.Box = Place(this, new Card { Radius = 12 * Sc.F, AccessibleName = title, AccessibleRole = AccessibleRole.Grouping },
+                x, 128 + CardGap, w, 208);
             float iw = w - 32;
 
-            AddLabel(ui.Box, title, 16, 14, iw, 24, Sc.Font(15, true), Theme.Fg);
+            AddLabel(ui.Box, title, 16, 16, iw, 24, Sc.Body(true), Theme.Fg, ContentAlignment.MiddleLeft);
 
             Caption(ui.Box, "Screens to turn on", 16, 48, iw);
-            ui.Screens = Place(ui.Box, new CheckList { Font = Sc.Font(13), DetailFont = Sc.Font(11.5f, true), RowHeight = Sc.S(32) }, 16, 68, iw, 96);
+            ui.Screens = Place(ui.Box, new CheckList
+            {
+                Font = Sc.Body(), DetailFont = Sc.Small(true), GlyphFont = Sc.Icons(16), RowHeight = Sc.S(32),
+                AccessibleName = title + " screens"
+            }, 16, 64, iw, 32);
             ui.Screens.RowToggled += delegate { SaveScreens(ui); };
 
-            Caption(ui.Box, "Layout", 16, 176, 120);
-            ui.Forget = Place(ui.Box, new FlatButton { Style = FlatButton.Kind.Ghost, Text = "Forget", Font = Sc.Font(12), TextColor = Theme.Muted, Radius = 6 },
-                w - 16 - 64, 171, 64, 24);
-            ui.Forget.Click += delegate { ForgetLayout(ui); };
-            ui.Layout = AddLabel(ui.Box, "", 16, 196, iw, 34, Sc.Font(12.5f), Theme.Fg);
-            ui.Save = Place(ui.Box, new FlatButton { Text = "Save current setup", Glyph = Theme.GlyphSave, GlyphFont = Sc.Icons(13), Font = Sc.Font(12.5f, true) },
-                16, 232, iw, 30);
+            ui.Layout = AddLabel(ui.Box, "", 16, 0, iw - 96, 32, Sc.Body(), Theme.Fg, ContentAlignment.MiddleLeft);
+            ui.Save = Place(ui.Box, new FlatButton { Text = "Save", Font = Sc.Body(true), AccessibleName = "Save " + title + " layout" },
+                w - 16 - 88, 0, 48, 32);
             ui.Save.Click += delegate { SaveCurrentLayout(ui); };
-            new ToolTip().SetToolTip(ui.Save, "Remembers which screens are on, their resolution, refresh rate, position and main screen");
+            ui.LayoutMenu = Place(ui.Box, new FlatButton { Style = FlatButton.Kind.Icon, Glyph = "\uE712", GlyphFont = Sc.Icons(16),
+                AccessibleName = title + " layout options" }, w - 16 - 32, 0, 32, 32);
+            ui.LayoutMenu.Click += delegate { ShowLayoutMenu(ui); };
+            ui.LayoutTip = new ToolTip();
+            ui.Box.Disposed += delegate { ui.LayoutTip.Dispose(); };
+            ui.LayoutTip.SetToolTip(ui.Save, "Save the screens and layout you are using now");
+            ui.LayoutTip.SetToolTip(ui.LayoutMenu, "Layout options");
 
-            Caption(ui.Box, "Sound", 16, 274, iw);
-            ui.Audio = Place(ui.Box, new DarkCombo { Font = Sc.Font(13), ItemHeight = Sc.S(24) }, 16, 292, iw, 30);
-            ui.Audio.SelectedIndexChanged += delegate { OnAudioChanged(ui); };
+            ui.Sound = Caption(ui.Box, "Sound", 16, 0, iw);
+            ui.Audio = Place(ui.Box, new SoundPicker(Sc, title + " sound output"), 16, 0, iw, 32);
+            ui.Audio.SelectionChanged += delegate { OnAudioChanged(ui); };
             return ui;
+        }
+
+        void LayoutProfile(ProfileUi ui)
+        {
+            ui.Screens.Height = Math.Max(1, Math.Min(4, ui.Screens.Rows.Count)) * ui.Screens.RowHeight;
+            int bottom = ui.Screens.Bottom;
+            ui.Layout.Top = ui.Save.Top = ui.LayoutMenu.Top = bottom + Sc.S(8);
+            ui.Sound.Top = bottom + Sc.S(48);
+            ui.Audio.Top = bottom + Sc.S(64);
+            ui.Box.Height = ui.Audio.Bottom + Sc.S(16);
+        }
+
+        void BuildSetupCard()
+        {
+            float width = W - 2 * WindowPadding;
+            setupCard = Place(this, new Card { Radius = Sc.S(12), Visible = false, AccessibleRole = AccessibleRole.Grouping },
+                WindowPadding, 0, width, 48);
+            setupHeading = AddLabel(setupCard, "", 16, 8, width - 200, 16, Sc.Body(true), Theme.Fg);
+            setupDetail = AddLabel(setupCard, "", 16, 24, width - 200, 16, Sc.Small(), Theme.Muted);
+            var run = Place(setupCard, new FlatButton { Text = "Run setup wizard", Style = FlatButton.Kind.Primary, Font = Sc.Body(true) },
+                width - 16 - 152, 8, 152, 32);
+            run.Click += delegate { OpenSetup(); };
+        }
+
+        void UpdateSetupCard(List<DisplayTarget> displays)
+        {
+            var screens = Settings.Tv.Screens;
+            bool empty = screens.Count == 0;
+            // Prefer the HDMI screens if the TV profile also contains a desk display.
+            var hdmi = screens.Where(s => ScreenConnection(s.Name) == "HDMI").ToList();
+            var external = screens.Where(s => ScreenConnection(s.Name) != "Built-in" && ScreenConnection(s.Name) != "LVDS").ToList();
+            var targets = hdmi.Count > 0 ? hdmi : external.Count > 0 ? external : screens;
+            bool disconnected = !empty && displays != null && !targets.Any(s => displays.Any(d => d.Key == s.Key));
+            setupHeading.Text = empty ? "TV profile is empty" : disconnected ? "TV not connected" : "";
+            setupDetail.Text = empty ? "Choose the screens and sound for TV mode."
+                : disconnected ? "Turn on or connect your TV, then run setup." : "";
+            setupCard.AccessibleName = setupHeading.Text;
+            setupCard.Visible = setupHeading.Text.Length > 0;
+        }
+
+        void LayoutMain()
+        {
+            LayoutProfile(pcUi);
+            LayoutProfile(tvUi);
+
+            int appsTop = Math.Max(pcUi.Box.Bottom, tvUi.Box.Bottom) + Sc.S(CardGap);
+            setupCard.Top = appsTop;
+            if (setupHeading.Text.Length > 0) appsTop = setupCard.Bottom + Sc.S(CardGap);
+            int appCount = Settings.TvApps.Count;
+            float headH = appCount > 0 ? 72 : 48;
+            float footH = appCount > 0 ? 12 : 8;
+            var workArea = (IsHandleCreated ? Screen.FromHandle(Handle) : Screen.PrimaryScreen).WorkingArea;
+            float room = (workArea.Height - (Height - ClientSize.Height) - appsTop) / Sc.F - headH - footH - WindowPadding;
+            int visible = Math.Max(1, Math.Min(Math.Min(appCount, MaxVisibleApps), (int)(room / AppRowH)));
+            bool rebuildAppCard = appCard == null || appCardVisibleRows != visible;
+            bool restoreAppFocus = rebuildAppCard && appCard != null && appCard.ContainsFocus;
+            int focusedApp = -1;
+            string focusedAction = null;
+            if (rebuildAppCard)
+            {
+                if (appCard != null)
+                {
+                    if (restoreAppFocus)
+                    {
+                        var row = appRows.Controls.Cast<Control>().FirstOrDefault(c => c.ContainsFocus);
+                        if (row != null)
+                        {
+                            focusedApp = appRows.Controls.IndexOf(row);
+                            var action = row.Controls.Cast<Control>().FirstOrDefault(c => c.Focused);
+                            if (action != null) focusedAction = action.Name;
+                        }
+                    }
+                    appCard.Dispose();
+                }
+                float rowsHeight = appCount > 0 ? visible * AppRowH : 24;
+                appCard = BuildAppCard(WindowPadding, W - 2 * WindowPadding, headH, rowsHeight, footH, visible);
+                appCardVisibleRows = visible;
+            }
+            appCard.Top = appsTop;
+            ClientSize = new Size(Sc.S(W), appCard.Bottom + Sc.S(WindowPadding));
+            statusToast.Present(statusText, statusError, ClientSize);
+            if (restoreAppFocus) FocusAppAction(focusedApp, focusedAction);
+            KeepOnScreen();
         }
 
         const int MaxVisibleApps = 3;
         const float AppRowH = 48;
 
         // Two switch columns on every app row, under headings at the top of the list.
-        const float SwitchColW = 106, RowButtonW = 30;
+        const float SwitchColW = 108, RowButtonW = 24;
 
         /// <summary>X (in row coordinates) where a switch column starts: 0 = "Open in TV mode", 1 = "Close in PC mode".</summary>
         static float SwitchColX(float rowWidth, int column)
         {
-            float buttons = RowButtonW * 2 + 4;
+            float buttons = RowButtonW * 2 + 8;
             return rowWidth - 12 - buttons - 8 - SwitchColW * (2 - column);
         }
 
-        /// <summary>"Apps for TV mode": one row per app with two labeled switches. Returns the card height.</summary>
-        float BuildAppCard(float x, float y, float w)
+        /// <summary>"Apps for TV mode": one row per app with two labeled switches.</summary>
+        Card BuildAppCard(float x, float w, float headH, float rowsHeight, float footH, int visible)
         {
             var apps = Settings.TvApps;
-            float headH = apps.Count > 0 ? 70 : 48;
-            const float footH = 10; // bottom padding
-            var workArea = (IsHandleCreated ? Screen.FromHandle(Handle) : Screen.PrimaryScreen).WorkingArea;
-            float room = (workArea.Height - (Height - ClientSize.Height)) / Sc.F - y - headH - footH - 46;
-            int visible = Math.Max(1, Math.Min(Math.Min(apps.Count, MaxVisibleApps), (int)(room / AppRowH)));
-            float cardH = headH + visible * AppRowH + footH;
-            var card = Place(this, new Card { Radius = 12 * Sc.F }, x, y, w, cardH);
+            var card = Place(this, new Card { Radius = 12 * Sc.F, AccessibleName = "Apps for TV mode", AccessibleRole = AccessibleRole.Grouping },
+                x, 0, w, headH + rowsHeight + footH);
             float iw = w - 32;
 
-            AddLabel(card, "Apps for TV mode", 16, 16, iw - 140, 24, Sc.Font(15, true), Theme.Fg);
-            var add = Place(card, new FlatButton { Text = "Add app", Glyph = "", GlyphFont = Sc.Icons(12), Font = Sc.Font(12.5f, true) },
+            AddLabel(card, "Apps for TV mode", 16, 16, iw - 140, 24, Sc.Body(true), Theme.Fg);
+            addAppButton = Place(card, new FlatButton { Text = "Add app", Glyph = "", GlyphFont = Sc.Icons(12), Font = Sc.Body(true) },
                 w - 16 - 116, 12, 116, 32);
-            add.Click += delegate { ShowAddMenu(add); };
+            addAppButton.Click += (sender, e) => ShowAddMenu((Control)sender);
 
-            bool scroll = apps.Count > MaxVisibleApps;
+            bool scroll = apps.Count > visible;
             var rows = Place(card, new Card { Fill = Theme.Card, Border = Theme.Card, BackColor = Theme.Card, Radius = 0, AutoScroll = scroll },
-                8, headH, w - 16, visible * AppRowH);
-            if (scroll) Native.UseDarkControlTheme(rows, false);
+                8, headH, w - 16, rowsHeight);
+            appRows = rows;
+            if (scroll) Native.ApplyScrollbarTheme(rows);
 
             if (apps.Count == 0)
             {
-                AddLabel(rows, "No apps yet. Add one, like Steam Big Picture or a media player.", 8, 0, w - 32, AppRowH,
-                    Sc.Font(13), Theme.Muted, ContentAlignment.MiddleLeft);
+                AddLabel(rows, "No apps yet. Add one, like Steam Big Picture or a media player.", 8, 0, w - 32, rowsHeight,
+                    Sc.Body(), Theme.Muted, ContentAlignment.MiddleLeft);
             }
             float rowW = w - 16 - (scroll ? SystemInformation.VerticalScrollBarWidth / Sc.F : 0);
             for (int i = 0; i < apps.Count; i++) BuildAppRow(rows, apps[i], i * AppRowH, rowW);
@@ -225,19 +314,20 @@ namespace TVMode
             {
                 // Column headings, lined up over the switches (rows sit 8 + 8 px in from the card edge).
                 float rw = rowW - 16, offset = 16;
-                var headFont = Sc.Font(10.5f, true);
-                AddLabel(card, "APP", offset + 12, 50, 120, 16, headFont, Theme.Muted);
-                AddLabel(card, "OPEN IN TV MODE", offset + SwitchColX(rw, 0), 50, SwitchColW, 16, headFont, Theme.Muted, ContentAlignment.TopCenter);
-                AddLabel(card, "CLOSE IN PC MODE", offset + SwitchColX(rw, 1), 50, SwitchColW, 16, headFont, Theme.Muted, ContentAlignment.TopCenter);
+                var headFont = Sc.Small(true);
+                AddLabel(card, "APP", offset + 12, 48, 120, 16, headFont, Theme.Muted);
+                AddLabel(card, "OPEN IN TV MODE", offset + SwitchColX(rw, 0), 48, SwitchColW, 16, headFont, Theme.Muted, ContentAlignment.TopCenter);
+                AddLabel(card, "CLOSE IN PC MODE", offset + SwitchColX(rw, 1), 48, SwitchColW, 16, headFont, Theme.Muted, ContentAlignment.TopCenter);
             }
-            return cardH;
+            return card;
         }
 
         void BuildAppRow(Card rows, TvApp app, float top, float w)
         {
             string name = AppLauncher.NameOf(app);
             float rw = w - 16;
-            var row = Place(rows, new Card { Fill = Theme.Inset, BackColor = Theme.Card, Radius = 8 * Sc.F }, 8, top + 4, rw, AppRowH - 8);
+            var row = Place(rows, new Card { Fill = Theme.Inset, BackColor = Theme.Card, Radius = 8 * Sc.F,
+                AccessibleName = name, AccessibleRole = AccessibleRole.Grouping }, 8, top + 4, rw, AppRowH - 8);
 
             const float textX = 48, btnW = RowButtonW, switchW = 44;
             var icon = AppCatalog.IconFor(app.Path, Sc.S(24));
@@ -246,18 +336,18 @@ namespace TVMode
 
             bool canClose = AppLauncher.CanClose(app.Path);
             float textW = SwitchColX(rw, 0) - textX - 8;
-            var title = AddLabel(row, name, textX, 2, textW, 20, Sc.Font(13.5f, true), Theme.Fg);
-            var summary = AddLabel(row, "", textX, 21, textW, 18, Sc.Font(11.5f), Theme.Muted);
+            var title = AddLabel(row, name, textX, 2, textW, 20, Sc.Body(true), Theme.Fg);
+            var summary = AddLabel(row, "", textX, 21, textW, 18, Sc.Small(), Theme.Muted);
 
             // Column 1: does this app open automatically in TV mode? (It stays in the list either way.)
-            var open = Place(row, new Toggle { Surface = Theme.Inset, Text = "", AccessibleName = "Open " + name + " in TV mode" },
-                SwitchColX(rw, 0) + (SwitchColW - switchW) / 2, 7, switchW, 26);
+            var open = Place(row, new Toggle { Name = "openApp", Surface = Theme.Inset, AccessibleName = "Open " + name + " in TV mode" },
+                SwitchColX(rw, 0) + (SwitchColW - switchW) / 2, 8, switchW, 24);
             open.SetQuietly(app.OpenInTv);
             new ToolTip().SetToolTip(open, "On: " + name + " opens automatically when you switch to TV mode.\nOff: it stays in the list but doesn't open.");
 
             // Column 2: close it again when going back to PC mode?
-            var close = Place(row, new Toggle { Surface = Theme.Inset, Text = "", AccessibleName = "Close " + name + " in PC mode" },
-                SwitchColX(rw, 1) + (SwitchColW - switchW) / 2, 7, switchW, 26);
+            var close = Place(row, new Toggle { Name = "closeApp", Surface = Theme.Inset, AccessibleName = "Close " + name + " in PC mode" },
+                SwitchColX(rw, 1) + (SwitchColW - switchW) / 2, 8, switchW, 24);
             close.SetQuietly(canClose && app.CloseOnPc);
             var closeTip = new ToolTip();
 
@@ -296,15 +386,20 @@ namespace TVMode
                 SetStatus(close.Checked ? name + " will close when you go back to PC mode." : name + " will stay open in PC mode.", false);
             };
 
-            var options = Place(row, new FlatButton { Style = FlatButton.Kind.Icon, Glyph = "", GlyphFont = Sc.Icons(13), Text = "Start options" },
-                rw - 12 - btnW * 2 - 4, 5, btnW, 30);
+            var options = Place(row, new FlatButton { Name = "appOptions", Style = FlatButton.Kind.Icon, Glyph = "", GlyphFont = Sc.Icons(13),
+                Text = "Start options", AccessibleName = "Start options for " + name },
+                rw - 12 - btnW * 2 - 8, 8, btnW, 24);
             options.Click += delegate { EditAppOptions(app); };
             new ToolTip().SetToolTip(options, string.IsNullOrEmpty(app.Args) ? "Start options" : "Start options: " + app.Args);
 
-            var remove = Place(row, new FlatButton { Style = FlatButton.Kind.Icon, Glyph = "", GlyphFont = Sc.Icons(12), Text = "Remove " + name },
-                rw - 12 - btnW, 5, btnW, 30);
+            var remove = Place(row, new FlatButton { Name = "removeApp", Style = FlatButton.Kind.Icon, Glyph = "", GlyphFont = Sc.Icons(12),
+                Text = "Remove " + name },
+                rw - 12 - btnW, 8, btnW, 24);
             remove.Click += delegate { BeginInvoke((MethodInvoker)delegate { RemoveApp(app); }); };
             new ToolTip().SetToolTip(remove, "Remove from the list");
+
+            foreach (var action in new Control[] { open, close, options, remove })
+                action.Enter += delegate { rows.ScrollControlIntoView(row); };
         }
 
         /// <summary>Grey, see-through copy of an icon, for apps that are switched off.</summary>
@@ -340,7 +435,7 @@ namespace TVMode
 
         void ShowAddMenu(Control anchor)
         {
-            var menu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), Font = Sc.Font(13), ImageScalingSize = new Size(Sc.S(18), Sc.S(18)) };
+            var menu = new ContextMenuStrip { Renderer = new ThemedMenuRenderer(), Font = Sc.Body(), ImageScalingSize = new Size(Sc.S(18), Sc.S(18)) };
             int added = 0;
             foreach (var preset in AppCatalog.Presets(Sc.S(18)))
             {
@@ -376,15 +471,16 @@ namespace TVMode
             }
             Settings.TvApps.Add(new TvApp { Name = c.Name, Path = c.Path, Args = c.Args ?? "", CloseOnPc = AppLauncher.CanClose(c.Path) });
             SaveQuietly();
-            BuildUi();
+            RebuildAppCard(-1, null);
             SetStatus("TV mode will open " + c.Name + ".", false);
         }
 
         void RemoveApp(TvApp app)
         {
+            int index = Settings.TvApps.IndexOf(app);
             Settings.TvApps.Remove(app);
             SaveQuietly();
-            BuildUi();
+            RebuildAppCard(Math.Min(index, Settings.TvApps.Count - 1), "openApp");
             SetStatus("Removed " + AppLauncher.NameOf(app) + ".", false);
         }
 
@@ -393,7 +489,22 @@ namespace TVMode
             using (var dialog = new AppStartOptions(UiNative.DpiOf(Handle), app))
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
             SaveQuietly();
-            BuildUi();
+            RebuildAppCard(Settings.TvApps.IndexOf(app), "appOptions");
+        }
+
+        void RebuildAppCard(int index, string action)
+        {
+            appCard.Dispose();
+            appCard = null;
+            LayoutMain();
+            FocusAppAction(index, action);
+        }
+
+        void FocusAppAction(int index, string action)
+        {
+            var target = index >= 0 && index < appRows.Controls.Count && action != null
+                ? appRows.Controls[index].Controls[action] : null;
+            (target ?? addAppButton).Focus();
         }
 
         /// <summary>After the window grows (more apps), keep it fully on its screen.</summary>
@@ -409,9 +520,9 @@ namespace TVMode
 
         void BuildTray()
         {
-            trayMenu = new ContextMenuStrip { Renderer = new DarkMenuRenderer(), ShowImageMargin = true };
-            float f = Native.PrimaryDpi() / 96f;
-            trayMenu.Font = new Font("Segoe UI", 13 * f, GraphicsUnit.Pixel);
+            trayMenu = new ContextMenuStrip { Renderer = new ThemedMenuRenderer(), ShowImageMargin = true };
+            var scale = new Scaler(Native.PrimaryDpi());
+            trayMenu.Font = scale.Body();
             trayPc = new ToolStripMenuItem("PC mode", null, delegate { DoSwitch(Mode.PC); });
             trayTv = new ToolStripMenuItem("TV mode", null, delegate { DoSwitch(Mode.TV); });
             trayMenu.Items.Add(trayPc);
@@ -422,7 +533,7 @@ namespace TVMode
             trayMenu.Items.Add("Settings...", null, delegate { ShowWindow(); OpenSettings(); });
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("Exit", null, delegate { exiting = true; Close(); });
-            foreach (ToolStripItem it in trayMenu.Items) it.Padding = new Padding((int)(4 * f));
+            foreach (ToolStripItem it in trayMenu.Items) it.Padding = new Padding(scale.S(4));
             trayMenu.Opening += delegate
             {
                 trayPc.Checked = currentMode == Mode.PC;
@@ -633,7 +744,7 @@ namespace TVMode
             try
             {
                 SetStatus("Switching to " + Modes.Name(mode) + " mode...", false);
-                lblStatus.Update();
+                statusToast.Update();
 
                 // Safety net: remember the current setup so it can come back if the TV shows no picture.
                 PreviousSetup before = null;
@@ -872,17 +983,28 @@ namespace TVMode
 
         void SetStatus(string text, bool error)
         {
-            if (lblStatus == null) return;
-            lblStatus.Text = text;
-            lblStatus.ForeColor = error ? Theme.Danger : Theme.Muted;
+            if (statusError && !error) return;
+            string message = text.Trim();
+            bool changed = message != statusText || error != statusError;
+            statusText = message;
+            statusError = error;
             statusTimer.Stop();
-            if (!error && text.Length > 0) statusTimer.Start(); // successes fade away, errors stay
+            if (!error && message.Length > 0) statusTimer.Start();
+            statusToast.Present(statusText, statusError, ClientSize);
+            if (changed) statusToast.Announce();
         }
 
         void AppendStatus(string text, bool error)
         {
-            if (lblStatus == null) return;
-            SetStatus((lblStatus.Text.TrimEnd() + " " + text).Trim(), error || lblStatus.ForeColor == Theme.Danger);
+            SetStatus(statusText + " " + text, error || statusError);
+        }
+
+        void DismissStatus()
+        {
+            statusTimer.Stop();
+            statusText = "";
+            statusError = false;
+            statusToast.Present(statusText, statusError, ClientSize);
         }
 
         void SaveQuietly()
@@ -938,27 +1060,42 @@ namespace TVMode
             SetStatus(Modes.Name(ui.Mode) + " profile will use the layout Windows remembers.", false);
         }
 
+        void ShowLayoutMenu(ProfileUi ui)
+        {
+            bool saved = Settings.For(ui.Mode).Layout != null;
+            var menu = new ContextMenuStrip { Renderer = new ThemedMenuRenderer(), Font = Sc.Body(), ShowImageMargin = false };
+            menu.Items.Add(saved ? "Save again" : "Save", null, delegate { SaveCurrentLayout(ui); });
+            menu.Items.Add("Forget", null, delegate { ForgetLayout(ui); }).Enabled = saved;
+            menu.Closed += delegate { BeginInvoke((MethodInvoker)delegate { menu.Dispose(); }); };
+            menu.Show(ui.LayoutMenu, new Point(ui.LayoutMenu.Width - menu.PreferredSize.Width, ui.LayoutMenu.Height + Sc.S(4)));
+        }
+
         void UpdateLayoutLabel(ProfileUi ui)
         {
             var layout = Settings.For(ui.Mode).Layout;
-            ui.Forget.Visible = layout != null;
             ui.Layout.ForeColor = layout != null ? Theme.Fg : Theme.Muted;
-            ui.Layout.Text = layout != null ? layout.Summary : "Not saved - Windows picks the layout.";
+            ui.Layout.Text = layout != null ? layout.CompactSummary : "Windows picks the layout";
+            ui.LayoutTip.SetToolTip(ui.Layout, layout != null ? layout.Summary : "");
         }
 
         static string ShortName(string displayName)
         {
-            int i = displayName.IndexOf("  (");
+            int i = displayName.LastIndexOf("  (", StringComparison.Ordinal);
             return i > 0 ? displayName.Substring(0, i) : displayName;
+        }
+
+        static string ScreenConnection(string name)
+        {
+            int suffix = name.LastIndexOf("  (", StringComparison.Ordinal);
+            return suffix >= 0 && name.EndsWith(")", StringComparison.Ordinal)
+                ? name.Substring(suffix + 3, name.Length - suffix - 4) : "";
         }
 
         void OnAudioChanged(ProfileUi ui)
         {
-            if (loading) return;
             var item = ui.Audio.SelectedEntry;
-            if (item == null) return;
-            string id = (string)item.Tag ?? "";
-            string name = id == "" ? "" : ShortAudioName(item.Text);
+            string id = item.Id;
+            string name = id == "" ? "" : item.Name;
             var p = Settings.For(ui.Mode);
             p.AudioId = id;
             p.AudioName = name;
@@ -974,9 +1111,6 @@ namespace TVMode
             else SetStatus("Saved: " + Modes.Name(ui.Mode) + " mode will play sound on " + name + ".", false);
         }
 
-        const string NotAvailable = "  ·  not available now";
-        static string ShortAudioName(string s) { return s.EndsWith(NotAvailable) ? s.Substring(0, s.Length - NotAvailable.Length) : s; }
-
         // ---------------- refresh
 
         void FillScreens(ProfileUi ui, List<DisplayTarget> displays)
@@ -988,7 +1122,7 @@ namespace TVMode
                 rows.Add(new CheckList.Row
                 {
                     Key = d.Key, SaveName = d.DisplayName, Text = ShortName(d.DisplayName) + "  ·  " + d.Connection,
-                    Checked = keys.Contains(d.Key), Detail = d.Active ? "ON" : "", DetailColor = Theme.Success
+                    Checked = keys.Contains(d.Key), Glyph = Theme.ScreenGlyph(d.Connection), Active = d.Active
                 });
             // Screens saved in the profile but not plugged in right now (e.g. the TV while it's off).
             foreach (var s in p.Screens)
@@ -997,7 +1131,7 @@ namespace TVMode
                 rows.Add(new CheckList.Row
                 {
                     Key = s.Key, SaveName = s.Name, Text = ShortName(s.Name), Checked = true, Dim = true,
-                    Detail = "NOT CONNECTED", DetailColor = Theme.Faint
+                    Glyph = Theme.ScreenGlyph(ScreenConnection(s.Name)), Detail = "NOT CONNECTED"
                 });
             }
             ui.Screens.SetRows(rows);
@@ -1006,37 +1140,18 @@ namespace TVMode
         void FillAudio(ProfileUi ui, List<AudioDevice> outputs)
         {
             var p = Settings.For(ui.Mode);
-            ui.Audio.Items.Clear();
-            var keep = new DarkCombo.Item { Text = "Don't change", Muted = true, Tag = "" };
-            ui.Audio.Items.Add(keep);
-            DarkCombo.Item selected = string.IsNullOrEmpty(p.AudioId) ? keep : null;
-            foreach (var d in outputs)
-            {
-                var it = new DarkCombo.Item { Text = d.Active ? d.Name : d.Name + NotAvailable, Muted = !d.Active, Tag = d.Id };
-                ui.Audio.Items.Add(it);
-                if (d.Id == p.AudioId) selected = it;
-            }
-            if (selected == null)
-            {
-                // e.g. the TV's HDMI sound, which only exists while the TV picture is on
-                selected = new DarkCombo.Item { Text = p.AudioName + NotAvailable, Muted = true, Tag = p.AudioId };
-                ui.Audio.Items.Add(selected);
-            }
-            ui.Audio.SelectedItem = selected;
+            ui.Audio.SetOutputs(outputs, p.AudioId, p.AudioName);
         }
 
         void RefreshAudio()
         {
             if (pcUi == null) return;
+            if (pcUi.Audio.DroppedDown || tvUi.Audio.DroppedDown) return;
             List<AudioDevice> outputs;
             try { outputs = AudioManager.GetOutputs(); }
             catch (Exception ex) { SetStatus("Couldn't read sound devices: " + ex.Message, true); return; }
-            if (pcUi.Audio.DroppedDown || tvUi.Audio.DroppedDown) return;
-            bool wasLoading = loading;
-            loading = true;
             FillAudio(pcUi, outputs);
             FillAudio(tvUi, outputs);
-            loading = wasLoading;
         }
 
         void RefreshAll()
@@ -1044,20 +1159,37 @@ namespace TVMode
             if (pcUi == null) return;
             List<DisplayTarget> displays;
             try { displays = DisplayManager.GetDisplays(); }
-            catch (Exception ex) { SetStatus(ex.Message, true); return; }
+            catch (Exception ex)
+            {
+                if (appCard == null)
+                {
+                    FillScreens(pcUi, new List<DisplayTarget>());
+                    FillScreens(tvUi, new List<DisplayTarget>());
+                    UpdateLayoutLabel(pcUi);
+                    UpdateLayoutLabel(tvUi);
+                    UpdateSetupCard(null);
+                    LayoutMain();
+                }
+                SetStatus(ex.Message, true);
+                return;
+            }
 
             FillScreens(pcUi, displays);
             FillScreens(tvUi, displays);
             UpdateLayoutLabel(pcUi);
             UpdateLayoutLabel(tvUi);
-            RefreshAudio();
             UpdateModeIndicators(displays);
+            RefreshAudio();
         }
 
         /// <param name="displays">Reuse an existing query, or null to query again.</param>
         void UpdateModeIndicators(List<DisplayTarget> displays)
         {
-            try { currentMode = displays != null ? Modes.Current(displays) : Modes.Current(); }
+            try
+            {
+                if (displays == null) displays = DisplayManager.GetDisplays();
+                currentMode = Modes.Current(displays);
+            }
             catch { currentMode = Mode.Unknown; }
             if (btnPc == null) return;
 
@@ -1066,13 +1198,17 @@ namespace TVMode
             btnTv.Active = currentMode == Mode.TV;
             btnPc.Subtitle = btnPc.Active ? "Active now" : "Switch  ·  " + hk;
             btnTv.Subtitle = btnTv.Active ? "Active now" : "Switch  ·  " + hk;
+            btnPc.AccessibleDescription = btnPc.Subtitle;
+            btnTv.AccessibleDescription = btnTv.Subtitle;
             btnPc.Invalidate();
             btnTv.Invalidate();
 
-            if (Settings.Tv.Screens.Count == 0) { pill.Text = "Set up your TV profile"; pill.Fill = Color.FromArgb(70, 56, 24); pill.TextFg = Theme.Warning; }
-            else if (currentMode == Mode.TV) { pill.Text = "TV mode"; pill.Fill = Theme.AccentSoft; pill.TextFg = Theme.AccentHover; }
-            else if (currentMode == Mode.PC) { pill.Text = "PC mode"; pill.Fill = Theme.AccentSoft; pill.TextFg = Theme.AccentHover; }
-            else { pill.Text = "Custom setup"; pill.Fill = Theme.Hover; pill.TextFg = Theme.Muted; }
+            UpdateSetupCard(displays);
+            LayoutMain();
+            pill.Text = setupHeading.Text.Length == 0 && currentMode == Mode.Unknown ? "Custom setup" : "";
+            pill.Visible = pill.Text.Length > 0;
+            pill.Fill = Theme.Hover;
+            pill.TextFg = Theme.Muted;
             pill.Fit(Sc);
             pill.Invalidate();
 
@@ -1138,7 +1274,7 @@ namespace TVMode
     {
         readonly MainForm main;
         HotkeyBox hotkey;
-        Label hint;
+        Label hint, logStatus;
 
         public SettingsDialog(MainForm main, int dpi) : base(dpi)
         {
@@ -1154,12 +1290,13 @@ namespace TVMode
 
         protected override void BuildUi()
         {
+            if (hotkey != null) hotkey.SetRecording(false);
             ClearUi();
             const float w = 460;
-            ClientSize = new Size(Sc.S(w), Sc.S(438));
+            ClientSize = new Size(Sc.S(w), Sc.S(496));
 
-            Caption(this, "Switch hotkey", 24, 22, w - 48);
-            hotkey = Place(this, new HotkeyBox { Font = Sc.Font(13, true), Combo = Settings.HotkeyText }, 24, 44, w - 48, 46);
+            Caption(this, "Switch hotkey", 24, 24, w - 48);
+            hotkey = Place(this, new HotkeyBox { Font = Sc.Body(true), Combo = Settings.HotkeyText }, 24, 48, w - 48, 40);
             hotkey.RecordingChanged += delegate
             {
                 // Release the hotkey while recording, so pressing the current combo doesn't switch screens.
@@ -1174,20 +1311,20 @@ namespace TVMode
                 hotkey.SetRecording(false);
                 SetHint("Saved. Press " + Settings.HotkeyText + " to switch.", false);
             };
-            hint = AddLabel(this, "", 24, 96, w - 48, 20, Sc.Font(12), Theme.Muted);
+            hint = AddLabel(this, "", 24, 96, w - 48, 24, Sc.Small(), Theme.Muted);
             SetHint("Toggles between PC and TV mode from anywhere. Click to change it.", false);
 
-            Caption(this, "General", 24, 138, w - 48);
-            var startup = Place(this, new Toggle { Text = "Start with Windows", Font = Sc.Font(13), ForeColor = Theme.Fg }, 24, 160, w - 48, 26);
+            Caption(this, "General", 24, 136, w - 48);
+            var startup = Place(this, new Toggle { Text = "Start with Windows", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 160, w - 48, 24);
             try { startup.SetQuietly(Settings.StartWithWindows); } catch { }
             startup.CheckedChanged += delegate
             {
                 try { Settings.StartWithWindows = startup.Checked; }
                 catch (Exception ex) { SetHint("Couldn't change startup setting: " + ex.Message, true); }
             };
-            AddLabel(this, "Runs quietly in the tray, so the hotkey always works.", 74, 186, w - 98, 20, Sc.Font(12), Theme.Muted);
+            AddLabel(this, "Runs quietly in the tray, so the hotkey always works.", 74, 184, w - 98, 24, Sc.Small(), Theme.Muted);
 
-            var refresh = Place(this, new Toggle { Text = "Laptop refresh rate follows charger / battery", Font = Sc.Font(13), ForeColor = Theme.Fg }, 24, 218, w - 48, 26);
+            var refresh = Place(this, new Toggle { Text = "Laptop refresh rate follows charger / battery", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 220, w - 48, 24);
             refresh.SetQuietly(Settings.LaptopRefreshFollowsPower);
             refresh.CheckedChanged += delegate
             {
@@ -1202,9 +1339,9 @@ namespace TVMode
                 catch (Exception ex) { SetHint(ex.Message, true); }
             };
             AddLabel(this, "Highest rate on the charger, " + DisplayManager.BatteryRefreshHz + "Hz on battery, like G-Helper. Applied after every switch.",
-                74, 244, w - 98, 36, Sc.Font(12), Theme.Muted);
+                74, 244, w - 98, 32, Sc.Small(), Theme.Muted);
 
-            var confirm = Place(this, new Toggle { Text = "Ask to keep TV mode", Font = Sc.Font(13), ForeColor = Theme.Fg }, 24, 292, w - 48, 26);
+            var confirm = Place(this, new Toggle { Text = "Ask to keep TV mode", Font = Sc.Body(), ForeColor = Theme.Fg }, 24, 288, w - 48, 24);
             confirm.SetQuietly(Settings.ConfirmTvSwitch);
             confirm.CheckedChanged += delegate
             {
@@ -1212,17 +1349,43 @@ namespace TVMode
                 try { Settings.Save(); } catch (Exception ex) { SetHint("Couldn't save settings: " + ex.Message, true); }
             };
             AddLabel(this, "After switching to TV mode, press Keep (or Enter). If you don't within 15 seconds - say the TV shows no picture - your previous screens come back.",
-                74, 318, w - 98, 52, Sc.Font(12), Theme.Muted);
+                74, 312, w - 98, 48, Sc.Small(), Theme.Muted);
 
-            var setup = Place(this, new FlatButton { Text = "Setup wizard", Font = Sc.Font(13) }, 24, 386, 130, 34);
+            var setup = Place(this, new FlatButton { Text = "Setup wizard", Font = Sc.Body() }, 24, 384, 128, 32);
             setup.Click += delegate
             {
                 Close();
                 main.BeginInvoke((MethodInvoker)main.OpenSetup);
             };
-            var done = Place(this, new FlatButton { Style = FlatButton.Kind.Primary, Text = "Done", Font = Sc.Font(13, true) }, w - 24 - 100, 386, 100, 34);
+            var log = Place(this, new FlatButton { Text = "Open switch log", Font = Sc.Body() }, 164, 384, 132, 32);
+            log.Click += delegate { OpenSwitchLog(); };
+            logStatus = AddLabel(this, "", 24, 424, w - 48, 24, Sc.Small(), Theme.Muted);
+            AddLabel(this, "About " + Program.AppName + " · Version " + Application.ProductVersion,
+                24, 448, w - 48, 24, Sc.Small(), Theme.Muted, ContentAlignment.MiddleLeft);
+            var done = Place(this, new FlatButton { Style = FlatButton.Kind.Primary, Text = "Done", Font = Sc.Body(true) }, w - 24 - 96, 384, 96, 32);
             done.Click += delegate { Close(); };
             ActiveControl = done;
+        }
+
+        void OpenSwitchLog()
+        {
+            logStatus.ForeColor = Theme.Muted;
+            logStatus.Text = "";
+            if (!File.Exists(SwitchLog.FilePath))
+            {
+                logStatus.Text = "No switch log has been written yet.";
+                return;
+            }
+            try
+            {
+                using (var process = System.Diagnostics.Process.Start(
+                    new System.Diagnostics.ProcessStartInfo(SwitchLog.FilePath) { UseShellExecute = true })) { }
+            }
+            catch (Exception ex)
+            {
+                logStatus.ForeColor = Theme.Danger;
+                logStatus.Text = "Couldn't open the switch log. " + ex.Message;
+            }
         }
 
         void SetHint(string text, bool error)
@@ -1267,15 +1430,8 @@ namespace TVMode
             const float w = 480;
             ClientSize = new Size(Sc.S(w), Sc.S(560));
 
-            // search field (borderless text box inside a rounded card)
-            var box = Place(this, new Card { Fill = Theme.Inset, Radius = 8 * Sc.F }, 20, 20, w - 40, 38);
-            search = new TextBox
-            {
-                BorderStyle = BorderStyle.None, BackColor = Theme.Inset, ForeColor = Theme.Fg, Font = Sc.Font(14), Text = query,
-                Left = Sc.S(12), Width = Sc.S(w - 40 - 24)
-            };
-            search.Top = (box.Height - search.PreferredHeight) / 2;
-            box.Controls.Add(search);
+            var box = Place(this, new TextField(Sc, query, "Search apps"), 16, 16, w - 32, 40);
+            search = box.Input;
             Native.SetPlaceholder(search, "Search apps");
             search.TextChanged += delegate { Fill(); };
             search.KeyDown += (s, e) =>
@@ -1293,18 +1449,28 @@ namespace TVMode
             {
                 View = View.Details, HeaderStyle = ColumnHeaderStyle.None, FullRowSelect = true, MultiSelect = false,
                 HideSelection = false, SmallImageList = rowSpacer, BackColor = Theme.Card, ForeColor = Theme.Fg,
-                BorderStyle = BorderStyle.None, Font = Sc.Font(13.5f)
-            }, 20, 70, w - 40, 418);
+                BorderStyle = BorderStyle.None, Font = Sc.Body(), AccessibleName = "Available apps"
+            }, 16, 68, w - 32, 420);
             list.Columns.Add("App", list.ClientSize.Width - SystemInformation.VerticalScrollBarWidth);
-            Native.UseDarkControlTheme(list, false);
+            Native.ApplyScrollbarTheme(list);
             // Draw rows ourselves: Windows' own selection is a light bar that clashes with the dark theme.
             list.OwnerDraw = true;
             list.DrawColumnHeader += (s, e) => { e.DrawDefault = true; };
+            ListViewItem hovered = null;
+            list.MouseMove += (s, e) =>
+            {
+                var item = list.GetItemAt(e.X, e.Y);
+                if (hovered == item) return;
+                hovered = item;
+                list.Invalidate();
+            };
+            list.MouseLeave += delegate { hovered = null; list.Invalidate(); };
             list.DrawItem += (s, e) =>
             {
                 bool sel = e.Item.Selected;
                 var bounds = new Rectangle(0, e.Bounds.Top, list.ClientSize.Width, e.Bounds.Height);
-                using (var b = new SolidBrush(sel ? Theme.AccentSoft : Theme.Card)) e.Graphics.FillRectangle(b, bounds);
+                var fill = e.Item == hovered && e.Item.Tag != null ? Theme.Hover : sel ? Theme.AccentSoft : Theme.Card;
+                using (var b = new SolidBrush(fill)) e.Graphics.FillRectangle(b, bounds);
                 if (sel) using (var bar = new SolidBrush(Theme.Accent)) e.Graphics.FillRectangle(bar, 0, bounds.Top + Sc.S(6), Sc.S(3), bounds.Height - Sc.S(12));
                 int x = Sc.S(12);
                 Image img = e.Item.ImageKey != null && images.Images.ContainsKey(e.Item.ImageKey) ? images.Images[e.Item.ImageKey] : null;
@@ -1314,20 +1480,27 @@ namespace TVMode
                     x += img.Width + Sc.S(12);
                 }
                 TextRenderer.DrawText(e.Graphics, e.Item.Text, list.Font, new Rectangle(x, bounds.Top, bounds.Width - x, bounds.Height),
-                    e.Item.Tag != null ? Theme.Fg : Theme.Muted, sel ? Theme.AccentSoft : Theme.Card,
+                    e.Item.Tag != null ? Theme.Fg : Theme.Muted, fill,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                if (list.Focused && e.Item.Focused)
+                {
+                    e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    Theme.DrawFocus(e.Graphics, bounds, Sc.F);
+                }
             };
             list.DrawSubItem += (s, e) => { };
             list.ItemSelectionChanged += delegate { list.Invalidate(); };
+            list.GotFocus += delegate { list.Invalidate(); };
+            list.LostFocus += delegate { list.Invalidate(); };
             list.DoubleClick += delegate { Choose(); };
             list.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) Choose(); };
 
-            var browse = Place(this, new FlatButton { Style = FlatButton.Kind.Ghost, Text = "Not listed? Browse for a file...", Font = Sc.Font(12.5f), TextAlignLeft = true, Radius = 6 },
+            var browse = Place(this, new FlatButton { Style = FlatButton.Kind.Ghost, Text = "Not listed? Browse for a file...", Font = Sc.Body(), TextAlignLeft = true, Radius = 6 },
                 16, 504, 230, 34);
             browse.Click += delegate { Browse(); };
-            var ok = Place(this, new FlatButton { Style = FlatButton.Kind.Primary, Text = "Choose", Font = Sc.Font(13, true) }, w - 20 - 100 - 10 - 90, 504, 100, 34);
+            var ok = Place(this, new FlatButton { Style = FlatButton.Kind.Primary, Text = "Choose", Font = Sc.Body(true) }, w - 16 - 100 - 8 - 88, 504, 100, 32);
             ok.Click += delegate { Choose(); };
-            var cancel = Place(this, new FlatButton { Text = "Cancel", Font = Sc.Font(13) }, w - 20 - 90, 504, 90, 34);
+            var cancel = Place(this, new FlatButton { Text = "Cancel", Font = Sc.Body() }, w - 16 - 88, 504, 88, 32);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; };
             CancelButton = null;
             KeyPreview = true;
@@ -1469,44 +1642,38 @@ namespace TVMode
             if (audio != null) waitForAudio = audio.Checked;
             ClearUi();
             const float w = 470;
-            float y = 20;
+            float y = 16;
             if (hasArguments)
             {
-                AddLabel(this, "Command-line arguments", 20, y, w - 40, 20, Sc.Font(12.5f), Theme.Muted);
-                var frame = Place(this, new Card { Fill = Theme.Inset, Radius = 8 * Sc.F }, 20, y + 26, w - 40, 36);
-                box = new TextBox
-                {
-                    BorderStyle = BorderStyle.None, BackColor = Theme.Inset, ForeColor = Theme.Fg, Font = Sc.Font(13.5f),
-                    Text = value ?? "", Left = Sc.S(10), Width = Sc.S(w - 60)
-                };
-                box.Top = (frame.Height - box.PreferredHeight) / 2;
-                frame.Controls.Add(box);
+                AddLabel(this, "Command-line arguments", 16, y, w - 32, 16, Sc.Body(), Theme.Muted);
+                var frame = Place(this, new TextField(Sc, value ?? "", "Command-line arguments"), 16, y + 24, w - 32, 32);
+                box = frame.Input;
                 Native.SetPlaceholder(box, "For example, --fullscreen");
-                y += 76;
+                y += 72;
             }
             else
             {
                 // Explain why there's no arguments box, rather than leaving it to look missing.
                 AddLabel(this, AppLauncher.IsSteam(app.Path) ? "Steam Big Picture doesn't take command-line arguments."
-                    : "Store apps and web links don't take command-line arguments.", 20, y, w - 40, 20, Sc.Font(12.5f), Theme.Muted);
-                y += 34;
+                    : "Store apps and web links don't take command-line arguments.", 16, y, w - 32, 24, Sc.Body(), Theme.Muted);
+                y += 32;
             }
 
             primary = Place(this, new Toggle { Text = "Wait for a TV profile screen to become the main display",
-                Font = Sc.Font(12.5f), ForeColor = Theme.Fg, Surface = BackColor }, 20, y, w - 40, 27);
+                Font = Sc.Body(), ForeColor = Theme.Fg, Surface = BackColor }, 16, y, w - 32, 24);
             primary.SetQuietly(waitForPrimary);
             audio = Place(this, new Toggle { Text = "Wait for the TV sound output to become the default",
-                Font = Sc.Font(12.5f), ForeColor = Theme.Fg, Surface = BackColor }, 20, y + 32, w - 40, 27);
+                Font = Sc.Body(), ForeColor = Theme.Fg, Surface = BackColor }, 16, y + 32, w - 32, 24);
             audio.SetQuietly(waitForAudio);
             AddLabel(this, "Apps are skipped after 12 seconds if a selected check is still pending.",
-                20, y + 64, w - 40, 22, Sc.Font(12), Theme.Muted);
+                16, y + 64, w - 32, 16, Sc.Small(), Theme.Muted);
             AddLabel(this, "The sound check needs an output selected in the TV profile.",
-                20, y + 86, w - 40, 22, Sc.Font(12), Theme.Muted);
+                16, y + 88, w - 32, 16, Sc.Small(), Theme.Muted);
             y += 120;
-            ClientSize = new Size(Sc.S(w), Sc.S(y + 52));
-            var ok = Place(this, new FlatButton { Style = FlatButton.Kind.Primary, Text = "Save", Font = Sc.Font(13, true) }, w - 210, y, 90, 34);
+            ClientSize = new Size(Sc.S(w), Sc.S(y + 48));
+            var ok = Place(this, new FlatButton { Style = FlatButton.Kind.Primary, Text = "Save", Font = Sc.Body(true) }, w - 200, y, 88, 32);
             ok.Click += delegate { SaveOptions(); };
-            var cancel = Place(this, new FlatButton { Text = "Cancel", Font = Sc.Font(13) }, w - 110, y, 90, 34);
+            var cancel = Place(this, new FlatButton { Text = "Cancel", Font = Sc.Body() }, w - 104, y, 88, 32);
             cancel.Click += delegate { DialogResult = DialogResult.Cancel; };
             ActiveControl = (Control)box ?? primary;
         }
@@ -1596,7 +1763,7 @@ namespace TVMode
             Opacity = 0.97;
             // Errors carry a plain-language explanation: give them more room, size the box to the text,
             // and keep them up longer so there's time to read.
-            var detailFont = sc.Font(14.5f);
+            var detailFont = sc.Body();
             int width = sc.S(error ? 470 : 380);
             int textH = Math.Max(sc.S(60), TextRenderer.MeasureText(detail ?? "", detailFont, new Size(width - sc.S(40), 0),
                 TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl).Height + sc.S(6));
@@ -1620,7 +1787,7 @@ namespace TVMode
             Controls.Add(new Label
             {
                 Text = title, Left = 0, Top = sc.S(74), Width = Width, Height = sc.S(42), TextAlign = ContentAlignment.MiddleCenter,
-                Font = sc.Font(28, true), ForeColor = Theme.Fg, BackColor = Theme.Card, UseMnemonic = false
+                Font = sc.Title(), ForeColor = Theme.Fg, BackColor = Theme.Card, UseMnemonic = false
             });
             lblDetail = new Label
             {
@@ -1635,14 +1802,14 @@ namespace TVMode
                 lblCountdown = new Label
                 {
                     Left = sc.S(20), Top = top, Width = Width - sc.S(40), Height = sc.S(24), TextAlign = ContentAlignment.MiddleCenter,
-                    Font = sc.Font(14, true), ForeColor = Theme.Fg, BackColor = Theme.Card, UseMnemonic = false
+                    Font = sc.Body(true), ForeColor = Theme.Fg, BackColor = Theme.Card, UseMnemonic = false
                 };
                 Controls.Add(lblCountdown);
                 int bw = sc.S(140), bh = sc.S(40), gap = sc.S(12), by = top + sc.S(38);
-                var back = new FlatButton { Text = "Go back", Font = sc.Font(14), Radius = 10 };
+                var back = new FlatButton { Text = "Go back", Font = sc.Body(), Radius = 10 };
                 back.SetBounds(Width / 2 - gap / 2 - bw, by, bw, bh);
                 back.Click += delegate { Decide(false); };
-                var keep = new FlatButton { Style = FlatButton.Kind.Primary, Text = "Keep", Font = sc.Font(14, true), Radius = 10 };
+                var keep = new FlatButton { Style = FlatButton.Kind.Primary, Text = "Keep", Font = sc.Body(true), Radius = 10 };
                 keep.SetBounds(Width / 2 + gap / 2, by, bw, bh);
                 keep.Click += delegate { Decide(true); };
                 Controls.Add(back);

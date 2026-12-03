@@ -276,21 +276,21 @@ namespace TVMode
         static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
         /// <summary>Dark title bar (Windows 10 20H1+ / 11); harmless where unsupported.</summary>
-        public static void UseDarkTitleBar(Form form)
+        public static void ApplyTitleBarTheme(Form form)
         {
             try
             {
-                int on = 1;
+                int on = Theme.IsDark ? 1 : 0;
                 if (DwmSetWindowAttribute(form.Handle, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, ref on, 4) != 0)
                     DwmSetWindowAttribute(form.Handle, 19 /* pre-20H1 value */, ref on, 4);
             }
             catch { }
         }
 
-        /// <summary>Dark scrollbars / dropdown parts for a standard control (theme names Windows itself uses).</summary>
-        public static void UseDarkControlTheme(Control c, bool combo)
+        /// <summary>Match the scrollbar appearance of a standard control to the app theme.</summary>
+        public static void ApplyScrollbarTheme(Control c)
         {
-            EventHandler apply = delegate { try { SetWindowTheme(c.Handle, combo ? "DarkMode_CFD" : "DarkMode_Explorer", null); } catch { } };
+            EventHandler apply = delegate { try { SetWindowTheme(c.Handle, Theme.IsDark ? "DarkMode_Explorer" : null, null); } catch { } };
             if (c.IsHandleCreated) apply(c, EventArgs.Empty);
             else c.HandleCreated += apply;
         }
@@ -380,6 +380,12 @@ namespace TVMode
             pid = 14
         };
 
+        public static PROPERTYKEY PKEY_AudioEndpoint_FormFactor = new PROPERTYKEY
+        {
+            fmtid = new Guid("1da5d803-d492-4edd-8c23-e0c0ffee7f0e"),
+            pid = 0
+        };
+
         [DllImport("ole32.dll")]
         public static extern int PropVariantClear(ref PROPVARIANT pvar);
 
@@ -441,26 +447,56 @@ namespace TVMode
         }
     }
 
+    enum AudioOutputKind { Speaker, Headphones, Display }
+
     class AudioDevice
     {
         public string Id;
         public string Name;
         public bool Active;
+        public AudioOutputKind Kind;
     }
 
     static class AudioManager
     {
-        static string ReadName(AudioNative.IMMDevice dev)
+        static void ReadProperties(AudioNative.IMMDevice dev, AudioDevice device)
         {
+            device.Name = "Unknown output";
             AudioNative.IPropertyStore store;
-            if (dev.OpenPropertyStore(0 /* STGM_READ */, out store) != 0 || store == null) return null;
+            if (dev.OpenPropertyStore(0 /* STGM_READ */, out store) != 0 || store == null) return;
             try
             {
                 var key = AudioNative.PKEY_Device_FriendlyName;
                 AudioNative.PROPVARIANT pv;
-                if (store.GetValue(ref key, out pv) != 0) return null;
-                try { return pv.vt == 31 /* VT_LPWSTR */ ? Marshal.PtrToStringUni(pv.p) : null; }
-                finally { AudioNative.PropVariantClear(ref pv); }
+                if (store.GetValue(ref key, out pv) == 0)
+                {
+                    try
+                    {
+                        if (pv.vt == 31 /* VT_LPWSTR */)
+                            device.Name = Marshal.PtrToStringUni(pv.p) ?? device.Name;
+                    }
+                    finally { AudioNative.PropVariantClear(ref pv); }
+                }
+
+                key = AudioNative.PKEY_AudioEndpoint_FormFactor;
+                if (store.GetValue(ref key, out pv) == 0)
+                {
+                    try
+                    {
+                        if (pv.vt == 19 /* VT_UI4 */)
+                            switch ((uint)pv.p.ToInt64())
+                            {
+                                case 3: // Headphones
+                                case 5: // Headset
+                                    device.Kind = AudioOutputKind.Headphones;
+                                    break;
+                                case 9: // DigitalAudioDisplayDevice (HDMI or DisplayPort)
+                                    device.Kind = AudioOutputKind.Display;
+                                    break;
+                            }
+                    }
+                    finally { AudioNative.PropVariantClear(ref pv); }
+                }
             }
             finally { Marshal.ReleaseComObject(store); }
         }
@@ -490,7 +526,7 @@ namespace TVMode
                             uint st;
                             dev.GetState(out st);
                             d.Active = st == AudioNative.DEVICE_STATE_ACTIVE;
-                            d.Name = ReadName(dev) ?? "Unknown output";
+                            ReadProperties(dev, d);
                             list.Add(d);
                         }
                         finally { Marshal.ReleaseComObject(dev); }
@@ -979,6 +1015,7 @@ namespace TVMode
 
             var byHw = BuildTargets(paths).ToDictionary(t => t.HwKey);
             var layout = new SavedLayout();
+            layout.Modes.AddRange(modes);
             var summary = new List<string>();
             foreach (var p in paths)
             {
@@ -986,34 +1023,15 @@ namespace TVMode
                 if (!byHw.TryGetValue(TargetKey(p), out t)) continue;
                 layout.Paths.Add(p);
                 layout.PathKeys.Add(t.Key);
-                summary.Add(Describe(t, p, modes));
+                string name = string.IsNullOrEmpty(t.FriendlyName) ? (t.IsInternal ? "Laptop" : "Screen") : t.FriendlyName;
+                string timing = layout.DescribeTiming(p);
+                uint source = p.sourceInfo.modeInfoIdx;
+                bool primary = source < modes.Length && IsPrimarySource(modes[source]);
+                summary.Add(name + (timing.Length > 0 ? " " + timing : "") + (primary ? " (main)" : ""));
             }
-            layout.Modes.AddRange(modes);
             layout.Summary = string.Join(", ", summary);
             if (layout.Paths.Count == 0) throw new Exception("No screens are on.");
             return layout;
-        }
-
-        static string Describe(DisplayTarget t, Native.DISPLAYCONFIG_PATH_INFO p, Native.DISPLAYCONFIG_MODE_INFO[] modes)
-        {
-            string name = string.IsNullOrEmpty(t.FriendlyName) ? (t.IsInternal ? "Laptop" : "Screen") : t.FriendlyName;
-            string res = "", hz = "", main = "";
-            uint si = p.sourceInfo.modeInfoIdx, ti = p.targetInfo.modeInfoIdx;
-            if (si < modes.Length && modes[si].infoType == Native.DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
-            {
-                var m = modes[si];
-                // source mode: width, height | pixelFormat, position.x | position.y
-                res = " " + (uint)(m.u0 & 0xFFFFFFFF) + "x" + (uint)(m.u0 >> 32);
-                if (IsPrimarySource(m)) main = " (main)";
-            }
-            if (ti < modes.Length && modes[ti].infoType == Native.DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
-            {
-                // target mode: pixelRate | hSync | vSync(numerator, denominator) | ...
-                ulong v = modes[ti].u2;
-                uint num = (uint)(v & 0xFFFFFFFF), den = (uint)(v >> 32);
-                if (den != 0) hz = " " + Math.Round((double)num / den) + "Hz";
-            }
-            return name + res + hz + main;
         }
 
         /// <summary>
@@ -1090,6 +1108,42 @@ namespace TVMode
         public string Summary = "";
 
         public HashSet<string> Keys { get { return new HashSet<string>(PathKeys); } }
+
+        public string CompactSummary
+        {
+            get
+            {
+                if (Paths.Count > 1) return "✓ Saved: " + Paths.Count + " screens";
+                string timing = Paths.Count == 1 ? DescribeTiming(Paths[0]) : "";
+                return timing.Length > 0 ? "✓ Saved: " + timing : "✓ Saved";
+            }
+        }
+
+        public string DescribeTiming(Native.DISPLAYCONFIG_PATH_INFO path)
+        {
+            var parts = new List<string>(2);
+            uint source = path.sourceInfo.modeInfoIdx, target = path.targetInfo.modeInfoIdx;
+            if (source < Modes.Count && Modes[(int)source].infoType == Native.DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            {
+                ulong size = Modes[(int)source].u0;
+                parts.Add((uint)size + "×" + (uint)(size >> 32));
+            }
+
+            var rate = path.targetInfo.refreshRate;
+            if (target < Modes.Count && Modes[(int)target].infoType == Native.DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+            {
+                // The target mode stores vSync as a numerator and denominator.
+                ulong vSync = Modes[(int)target].u2;
+                if ((uint)(vSync >> 32) != 0)
+                {
+                    rate.Numerator = (uint)vSync;
+                    rate.Denominator = (uint)(vSync >> 32);
+                }
+            }
+            if (rate.Numerator != 0 && rate.Denominator != 0)
+                parts.Add(Math.Round((double)rate.Numerator / rate.Denominator) + " Hz");
+            return string.Join(" · ", parts);
+        }
     }
 
     class Profile
